@@ -1,9 +1,11 @@
-name: JPGC Stuidos
+
+name: Deploy GitHub Pages
 
 on:
   push:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
@@ -11,30 +13,42 @@ permissions:
   pages: write
   id-token: write
 
+# Prevent overlapping deployments.
+# Never cancel a deployment that is already running.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    name: Deploy to GitHub Pages
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      # Get repository files
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Configure GitHub Pages
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload website
-        uses: actions/upload-pages-artifact@v3
+      # Upload website files
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v4
         with:
-          path: .
+          path: ./
 
+      # Deploy website
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          timeout: 1200000
+          error_count: 20
+          reporting_interval: 10000
