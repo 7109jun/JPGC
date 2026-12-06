@@ -253,7 +253,7 @@
           <p class="subtitle">JPEG 이미지에 파일을 담는 무손실 컨테이너 도구</p>
         </div>
       </div>
-      <div class="version">JPGC Format v1</div>
+      <div class="version">JPGC Format v2</div>
     </header>
 
     <main class="grid">
@@ -299,7 +299,15 @@
         <div class="panel">
           <div class="section-head">
             <h2>3. JPGC 생성</h2>
-            <span class="hint">압축 없음</span>
+            <span class="hint">압축 선택 가능</span>
+          </div>
+          <div class="field">
+            <label for="compressionMode">JPGC 데이터 압축 방식</label>
+            <select class="text-input" id="compressionMode">
+              <option value="none">압축 안 함</option>
+              <option value="gzip">GZIP 압축</option>
+            </select>
+            <div class="hint">선택한 방식은 JPGC 데이터 영역에만 적용됩니다. JPEG 이미지 바이트는 변경하지 않습니다.</div>
           </div>
           <div class="field">
             <label for="outputName">저장 파일 이름 (내보내기 확장자 .jpg 고정)</label>
@@ -347,8 +355,8 @@
         </div>
 
         <div class="format-box">
-          <h3>JPGC v1 구조</h3>
-          <p><code>JPEG</code> + <code>APP15 JPGC segments</code>. JPGC 메타데이터와 원본 파일 바이트를 JPEG 내부의 표준 APP15 마커 세그먼트에 저장합니다.</p>
+          <h3>JPGC v2 구조</h3>
+          <p><code>JPEG</code> + <code>APP15 JPGC segments</code>. JPGC 데이터 영역은 선택적으로 GZIP 압축할 수 있으며, 압축 방식과 원본 크기를 기록해 열 때 자동으로 복원합니다. JPEG 이미지 바이트는 압축 대상이 아닙니다.</p>
         </div>
         <div class="format-box">
           <h3>동작 방식</h3>
@@ -356,7 +364,7 @@
         </div>
         <div class="format-box">
           <h3>데이터 보존</h3>
-          <p>파일 내용은 압축·변환하지 않습니다. 파일 이름과 크기, 데이터 위치를 기록하며 추출 시 원본 바이트를 복원합니다. 내보내기 확장자는 항상 <code>.jpg</code>입니다. 컨테이너 여부는 확장자가 아니라 내부 APP15 시그니처로 판별합니다.</p>
+          <p>압축 안 함을 선택하면 파일 데이터가 원본 바이트 그대로 저장됩니다. GZIP을 선택하면 JPGC 영역 전체를 압축하고, 열기·추출 시 자동으로 해제합니다. 두 방식 모두 파일은 바이트 단위로 복원됩니다. 내보내기 확장자는 항상 <code>.jpg</code>입니다.</p>
         </div>
       </aside>
     </main>
@@ -373,8 +381,12 @@
     const FOOTER_SIZE = FOOTER.length;
     const APP15_MARKER = 0xef;
     const APP15_MAX_PAYLOAD = 65533; // JPEG segment length is limited to 65535, including its 2-byte length field.
-    const CHUNK_HEADER_SIZE = 28;
-    const CHUNK_DATA_SIZE = APP15_MAX_PAYLOAD - CHUNK_HEADER_SIZE;
+    // APP15 wrapper v1 is retained for reading earlier JPGC files.
+    const CHUNK_HEADER_V1_SIZE = 28;
+    const CHUNK_DATA_V1_SIZE = APP15_MAX_PAYLOAD - CHUNK_HEADER_V1_SIZE;
+    // APP15 wrapper v2 adds compression method and uncompressed body length.
+    const CHUNK_HEADER_V2_SIZE = 40;
+    const CHUNK_DATA_V2_SIZE = APP15_MAX_PAYLOAD - CHUNK_HEADER_V2_SIZE;
     const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
     const $ = (id) => document.getElementById(id);
@@ -533,32 +545,76 @@
       const chunks = new Map();
       for (const segment of headerInfo.segments) {
         const dataLength = segment.dataEnd - segment.dataStart;
-        if (dataLength < CHUNK_HEADER_SIZE) throw new Error('JPGC APP15 청크 헤더가 잘렸습니다.');
+        if (dataLength < CHUNK_HEADER_V1_SIZE) throw new Error('JPGC APP15 청크 헤더가 잘렸습니다.');
         const view = new DataView(bytes.buffer, bytes.byteOffset + segment.dataStart, dataLength);
         const version = view.getUint32(8, false);
-        const index = view.getUint32(12, false);
-        const count = view.getUint32(16, false);
-        const totalBig = view.getBigUint64(20, false);
-        if (version !== 1) throw new Error(`지원하지 않는 JPGC 세그먼트 버전입니다: ${version}`);
-        if (count < 1 || index >= count || totalBig > BigInt(MAX_SAFE)) throw new Error('JPGC 청크 인덱스 또는 전체 크기가 올바르지 않습니다.');
+        let index, count, totalBig, compression = 'none', originalLength;
+        let headerSize, chunkDataSize;
+        if (version === 1) {
+          index = view.getUint32(12, false);
+          count = view.getUint32(16, false);
+          totalBig = view.getBigUint64(20, false);
+          headerSize = CHUNK_HEADER_V1_SIZE;
+          chunkDataSize = CHUNK_DATA_V1_SIZE;
+          originalLength = totalBig;
+        } else if (version === 2) {
+          if (dataLength < CHUNK_HEADER_V2_SIZE) throw new Error('JPGC v2 청크 헤더가 잘렸습니다.');
+          index = view.getUint32(12, false);
+          count = view.getUint32(16, false);
+          totalBig = view.getBigUint64(20, false);
+          const compressionCode = view.getUint32(28, false);
+          const originalBig = view.getBigUint64(32, false);
+          if (compressionCode === 0) compression = 'none';
+          else if (compressionCode === 1) compression = 'gzip';
+          else throw new Error(`지원하지 않는 JPGC 압축 방식입니다: ${compressionCode}`);
+          originalLength = originalBig;
+          headerSize = CHUNK_HEADER_V2_SIZE;
+          chunkDataSize = CHUNK_DATA_V2_SIZE;
+        } else {
+          throw new Error(`지원하지 않는 JPGC 세그먼트 버전입니다: ${version}`);
+        }
+        if (count < 1 || index >= count || totalBig > BigInt(MAX_SAFE) || originalLength > BigInt(MAX_SAFE)) throw new Error('JPGC 청크 인덱스 또는 전체 크기가 올바르지 않습니다.');
         const totalLength = Number(totalBig);
-        if (count !== Math.ceil(totalLength / CHUNK_DATA_SIZE)) throw new Error('JPGC 청크 개수와 선언된 전체 크기가 일치하지 않습니다.');
-        if (!common) common = { version, count, totalLength };
-        else if (common.version !== version || common.count !== count || common.totalLength !== totalLength) throw new Error('JPGC 청크들의 공통 헤더 정보가 서로 다릅니다.');
+        const rawLength = Number(originalLength);
+        if (count !== Math.ceil(totalLength / chunkDataSize)) throw new Error('JPGC 청크 개수와 선언된 전체 크기가 일치하지 않습니다.');
+        if (compression === 'none' && rawLength !== totalLength) throw new Error('압축되지 않은 JPGC의 길이 정보가 일치하지 않습니다.');
+        if (!common) common = { version, count, totalLength, compression, rawLength, headerSize, chunkDataSize };
+        else if (common.version !== version || common.count !== count || common.totalLength !== totalLength || common.compression !== compression || common.rawLength !== rawLength) throw new Error('JPGC 청크들의 공통 헤더 정보가 서로 다릅니다.');
         if (chunks.has(index)) throw new Error(`JPGC 청크가 중복되었습니다: ${index}`);
-        const chunk = bytes.subarray(segment.dataStart + CHUNK_HEADER_SIZE, segment.dataEnd);
-        const expected = index === count - 1 ? totalLength - index * CHUNK_DATA_SIZE : CHUNK_DATA_SIZE;
+        const chunk = bytes.subarray(segment.dataStart + headerSize, segment.dataEnd);
+        const expected = index === count - 1 ? totalLength - index * chunkDataSize : chunkDataSize;
         if (chunk.length !== expected) throw new Error(`JPGC 청크 ${index + 1}의 데이터 길이가 올바르지 않습니다.`);
         chunks.set(index, chunk);
       }
       if (!common || chunks.size !== common.count) throw new Error('JPGC 청크 일부가 누락되었습니다.');
-      const body = new Uint8Array(common.totalLength);
+      const storedBody = new Uint8Array(common.totalLength);
       for (let i = 0; i < common.count; i++) {
         const chunk = chunks.get(i);
         if (!chunk) throw new Error(`JPGC 청크 ${i + 1}을 찾을 수 없습니다.`);
-        body.set(chunk, i * CHUNK_DATA_SIZE);
+        storedBody.set(chunk, i * common.chunkDataSize);
       }
-      return body;
+      return { storedBody, compression: common.compression, originalLength: common.rawLength, segmentVersion: common.version };
+    }
+
+    async function gzipTransform(blob, mode) {
+      const StreamType = mode === 'compress' ? globalThis.CompressionStream : globalThis.DecompressionStream;
+      if (typeof StreamType !== 'function') {
+        throw new Error('이 브라우저는 GZIP 스트림을 지원하지 않습니다. 최신 Chrome, Edge 또는 Firefox를 사용하세요.');
+      }
+      try {
+        const transformed = blob.stream().pipeThrough(new StreamType('gzip'));
+        return new Uint8Array(await new Response(transformed).arrayBuffer());
+      } catch (error) {
+        throw new Error(`GZIP ${mode === 'compress' ? '압축' : '해제'}에 실패했습니다: ${error.message || error}`);
+      }
+    }
+
+    async function restoreJpgcBody(containerData) {
+      if (containerData.compression === 'none') return containerData.storedBody;
+      if (containerData.compression !== 'gzip') throw new Error('알 수 없는 JPGC 압축 방식입니다.');
+      const restored = await gzipTransform(new Blob([containerData.storedBody]), 'decompress');
+      if (restored.length !== containerData.originalLength) throw new Error('GZIP 해제 결과 크기가 JPGC에 기록된 원본 크기와 일치하지 않습니다.');
+      return restored;
     }
 
     function createObjectUrl(blob, key) {
@@ -604,18 +660,19 @@
       }
     }
 
-    async function verifyGeneratedContainer(blob, originalJpegBytes, expectedBodyBlob) {
+    async function verifyGeneratedContainer(blob, originalJpegBytes, expectedBodyBytes, compression) {
       const outputBytes = new Uint8Array(await blob.arrayBuffer());
       const jpegEnd = findJpegEnd(outputBytes);
       if (jpegEnd !== outputBytes.length) throw new Error('내보내기 결과에 JPEG 종료 마커 뒤의 추가 데이터가 있습니다.');
       const headerInfo = inspectJpegHeader(outputBytes);
-      const extractedBody = collectJpgcBody(outputBytes, headerInfo);
-      const expectedBody = new Uint8Array(await expectedBodyBlob.arrayBuffer());
-      if (!equalBytes(extractedBody, expectedBody)) throw new Error('JPGC 내부 데이터 자체 검증에 실패했습니다.');
+      const containerData = collectJpgcBody(outputBytes, headerInfo);
+      if (containerData.compression !== compression) throw new Error('JPGC 압축 방식 검증에 실패했습니다.');
+      const extractedBody = await restoreJpgcBody(containerData);
+      if (!equalBytes(extractedBody, expectedBodyBytes)) throw new Error('JPGC 내부 데이터 자체 검증에 실패했습니다.');
       const cleanJpeg = removeJpgcSegments(outputBytes, headerInfo, jpegEnd);
       if (!equalBytes(cleanJpeg, originalJpegBytes)) throw new Error('기본 JPEG 원본 바이트가 변경되었습니다.');
       await assertJpegDecodes(blob);
-      return { segmentCount: headerInfo.segments.length, byteLength: outputBytes.length };
+      return { segmentCount: headerInfo.segments.length, byteLength: outputBytes.length, storedLength: containerData.storedBody.length, originalLength: extractedBody.length };
     }
 
     async function loadBaseImage(file) {
@@ -675,7 +732,7 @@
         state.files.push({ name: name || file.name, file });
       }
       renderFiles();
-      if (incoming.length) setStatus('createStatus', `${incoming.length}개 파일을 추가했습니다. 원본 데이터는 압축하지 않습니다.`, 'info');
+      if (incoming.length) setStatus('createStatus', `${incoming.length}개 파일을 추가했습니다. 압축 방식은 JPGC 생성 시 선택합니다.`, 'info');
     }
 
     function writeU32(view, offset, value) { view.setUint32(offset, value, false); }
@@ -688,6 +745,7 @@
       clearStatus('createStatus');
       if (!state.baseBytes) { setStatus('createStatus', '먼저 기본 JPEG 이미지를 선택하세요.', 'error'); return; }
       if (state.files.length === 0) { setStatus('createStatus', '컨테이너에 넣을 파일을 하나 이상 추가하세요.', 'error'); return; }
+      const compression = $('compressionMode').value;
       const totalPayload = state.files.reduce((sum, item) => sum + item.file.size, 0);
       if (!Number.isSafeInteger(totalPayload)) { setStatus('createStatus', '파일 데이터 총합이 브라우저의 안전한 크기 범위를 초과합니다.', 'error'); return; }
 
@@ -706,52 +764,68 @@
       writeU32(bodyHeaderView, 8, 1);
       writeU32(bodyHeaderView, 12, manifestBytes.length);
       writeU64(bodyHeaderView, 16, totalPayload);
-      const body = new Blob([bodyHeader, manifestBytes, ...state.files.map(item => item.file), FOOTER]);
-      const chunkCount = Math.ceil(body.size / CHUNK_DATA_SIZE);
-      if (!Number.isSafeInteger(body.size) || chunkCount < 1 || chunkCount > 0xffffffff) {
+      const rawBodyBlob = new Blob([bodyHeader, manifestBytes, ...state.files.map(item => item.file), FOOTER]);
+      if (!Number.isSafeInteger(rawBodyBlob.size)) { setStatus('createStatus', 'JPGC 데이터가 현재 브라우저에서 지원하는 크기를 초과합니다.', 'error'); return; }
+
+      let storedBody;
+      let rawBodyBytes;
+      try {
+        rawBodyBytes = new Uint8Array(await rawBodyBlob.arrayBuffer());
+        storedBody = compression === 'gzip' ? await gzipTransform(rawBodyBlob, 'compress') : rawBodyBytes;
+      } catch (error) {
+        setStatus('createStatus', error.message || 'JPGC 데이터 압축에 실패했습니다.', 'error');
+        return;
+      }
+
+      const chunkCount = Math.ceil(storedBody.length / CHUNK_DATA_V2_SIZE);
+      if (!Number.isSafeInteger(storedBody.length) || chunkCount < 1 || chunkCount > 0xffffffff) {
         setStatus('createStatus', 'JPGC 데이터가 현재 브라우저에서 지원하는 크기를 초과합니다.', 'error'); return;
       }
 
       const headerInfo = inspectJpegHeader(state.baseBytes);
       const base = state.baseBytes;
       const parts = [base.subarray(0, headerInfo.insertOffset)];
+      const compressionCode = compression === 'gzip' ? 1 : 0;
       for (let index = 0; index < chunkCount; index++) {
-        const chunkStart = index * CHUNK_DATA_SIZE;
-        const chunkEnd = Math.min(body.size, chunkStart + CHUNK_DATA_SIZE);
-        const chunk = body.slice(chunkStart, chunkEnd);
-        const appSegmentHeader = new Uint8Array(4 + CHUNK_HEADER_SIZE);
+        const chunkStart = index * CHUNK_DATA_V2_SIZE;
+        const chunkEnd = Math.min(storedBody.length, chunkStart + CHUNK_DATA_V2_SIZE);
+        const chunk = storedBody.subarray(chunkStart, chunkEnd);
+        const appSegmentHeader = new Uint8Array(4 + CHUNK_HEADER_V2_SIZE);
         appSegmentHeader[0] = 0xff;
         appSegmentHeader[1] = APP15_MARKER;
-        const segmentLength = CHUNK_HEADER_SIZE + chunk.size + 2;
+        const segmentLength = CHUNK_HEADER_V2_SIZE + chunk.length + 2;
         appSegmentHeader[2] = (segmentLength >>> 8) & 0xff;
         appSegmentHeader[3] = segmentLength & 0xff;
         appSegmentHeader.set(MAGIC, 4);
         const segmentView = new DataView(appSegmentHeader.buffer);
-        writeU32(segmentView, 12, 1);
+        writeU32(segmentView, 12, 2);
         writeU32(segmentView, 16, index);
         writeU32(segmentView, 20, chunkCount);
-        writeU64(segmentView, 24, body.size);
+        writeU64(segmentView, 24, storedBody.length);
+        writeU32(segmentView, 32, compressionCode);
+        writeU64(segmentView, 36, rawBodyBlob.size);
         parts.push(appSegmentHeader, chunk);
       }
       parts.push(base.subarray(headerInfo.insertOffset));
       const blob = new Blob(parts, { type: 'image/jpeg' });
 
-      // Fail closed: never save a result unless the JPEG stream, embedded bytes,
-      // unchanged source image, and browser image decoding all pass verification.
+      // Fail closed: only save when the selected compression mode round-trips exactly.
       let verification;
       try {
-        verification = await verifyGeneratedContainer(blob, base, body);
+        verification = await verifyGeneratedContainer(blob, base, rawBodyBytes, compression);
       } catch (error) {
-        setStatus('createStatus', `저장 중단: 생성된 JPEG 검증에 실패했습니다. ${error.message}`, 'error');
+        setStatus('createStatus', `저장 중단: 생성된 JPEG/JPGC 검증에 실패했습니다. ${error.message}`, 'error');
         return;
       }
 
-      // JPGC always exports as .jpg. The extension does not affect the binary format.
       const requestedName = $('outputName').value.trim() || 'image.jpg';
       const stem = requestedName.replace(/\.(?:jpgc|jpe?g)$/i, '');
       const outputName = `${safeName(stem)}.jpg`;
       downloadBlob(blob, outputName);
-      setStatus('createStatus', `생성 및 자체 검증 완료: ${outputName} · 전체 ${formatSize(blob.size)} · 내부 파일 ${state.files.length}개 · APP15 ${verification.segmentCount}개. 원본 JPEG 바이트, JPGC 데이터, JPEG 디코딩을 검증했습니다.`, 'ok');
+      const savedBodySize = formatSize(verification.storedLength);
+      const rawBodySize = formatSize(verification.originalLength);
+      const compressionLabel = compression === 'gzip' ? `GZIP ${rawBodySize} → ${savedBodySize}` : `압축 없음 ${savedBodySize}`;
+      setStatus('createStatus', `생성 및 자체 검증 완료: ${outputName} · ${compressionLabel} · 전체 ${formatSize(blob.size)} · 내부 파일 ${state.files.length}개 · APP15 ${verification.segmentCount}개. JPEG 이미지 원본과 내부 파일 복원을 검증했습니다.`, 'ok');
     }
 
     function downloadBlob(blob, name) {
@@ -769,7 +843,8 @@
         const bytes = new Uint8Array(await file.arrayBuffer());
         const jpegEnd = findJpegEnd(bytes);
         const headerInfo = inspectJpegHeader(bytes);
-        const body = collectJpgcBody(bytes, headerInfo);
+        const containerData = collectJpgcBody(bytes, headerInfo);
+        const body = await restoreJpgcBody(containerData);
         if (body.length < HEADER_SIZE + FOOTER_SIZE) throw new Error('JPGC 내부 데이터가 너무 짧습니다.');
         if (!isBytesAt(body, 0, MAGIC)) throw new Error('JPGC 내부 시그니처가 올바르지 않습니다.');
 
@@ -816,7 +891,7 @@
         $('loadedSize').textContent = formatSize(payloadLength);
         renderLoadedFiles();
         $('loadedInfo').classList.add('visible');
-        setStatus('openStatus', `JPGC v${version} 확인 완료. JPEG 구조와 ${headerInfo.segments.length}개 APP15 데이터 세그먼트를 검증했습니다.`, 'ok');
+        setStatus('openStatus', `JPGC 컨테이너 v${containerData.segmentVersion} 확인 완료 (내부 데이터 v${version}) · ${containerData.compression === 'gzip' ? 'GZIP 압축' : '압축 없음'}. 데이터 복원 및 ${headerInfo.segments.length}개 APP15 세그먼트를 검증했습니다.`, 'ok');
       } catch (err) {
         state.loaded = null;
         setStatus('openStatus', err.message || 'JPGC 파일을 읽지 못했습니다.', 'error');
